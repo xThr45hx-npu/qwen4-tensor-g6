@@ -1,0 +1,15 @@
+/* q4add16 <expert file> <exp_scale_places.u32> <exp_scale_places16.u32> [first last] : adds the second order of the gate + up scales, which the prompt loop needs, to every expert (PROGRAMS.md 5b). The scales are taken from the slot itself; only bytes 819,200 .. 827,391 of a slot change, then its checksum.
+ * Head: pad[0] = number of layers finished (a repeated run changes nothing); every layer is synced before its new checksums are written, and compared after writing */
+#define _GNU_SOURCE
+#include "q4x.h"
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#define DIE(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); return 1; } while (0)
+int main(int c, char ** v) { if (c < 4) DIE("q4add16 <expert file> <places> <places16> [first last]"); static uint32_t p[3072], q[1024]; FILE * f = fopen(v[2], "rb"); if (!f || fread(p, 4, 3072, f) != 3072) DIE("%s", v[2]); fclose(f); f = fopen(v[3], "rb"); if (!f || fread(q, 4, 1024, f) != 1024) DIE("%s", v[3]); fclose(f); enum { AT = 819200, LEN = 8192, B = 16 }; for (int i = 0; i < 1024; ++i) { if (q[i] < AT || q[i] + 4 > AT + LEN) DIE("place %d is outside", i); for (int k = 0; k < 3072; ++k) if (p[k] == q[i]) DIE("place %d is used already", i); }
+    q4x_head * h; char * b; if (posix_memalign((void **) &h, 4096, Q4X_HEAD) || posix_memalign((void **) &b, 4096, (size_t) SLOT * B)) return 1; const int d = open(v[1], O_RDWR | O_DIRECT | O_CLOEXEC); if (d < 0 || pread(d, h, Q4X_HEAD, 0) != Q4X_HEAD || memcmp(h->magic, "Q4EXPRT", 8) || h->order != 1) DIE("%s: no expert file in NPU order", v[1]); const int a = c > 5 ? atoi(v[4]) : 0, z = c > 5 ? atoi(v[5]) : Q4X_LAYERS - 1; int n = 0;
+    for (int l = a; l <= z; ++l) { if (!h->l[l].done) continue; int ch = 0; const off_t at = Q4X_HEAD + (off_t) l * NX * SLOT; for (int e = 0; e < NX; e += B) { if (pread(d, b, (size_t) SLOT * B, at + (off_t) e * SLOT) != (ssize_t) SLOT * B) DIE("read"); for (int i = 0; i < B; ++i) { char * s = b + (size_t) i * SLOT; const uint32_t o = q4x_crc(s, SLOT); int same = 1; for (int k = 0; k < 1024; ++k) { same &= !memcmp(s + q[k], s + p[k], 4); memcpy(s + q[k], s + p[k], 4); } if (same && o == h->crc[l][e + i]) continue; if (!same && o != h->crc[l][e + i]) DIE("layer %d expert %d: wrong checksum before the change", l, e + i); const off_t w = at + (off_t) (e + i) * SLOT + AT; if (pwrite(d, s + AT, LEN, w) != LEN) DIE("write"); h->crc[l][e + i] = q4x_crc(s, SLOT); ++ch; } }
+        if (ch) { if (fdatasync(d) || pwrite(d, h, Q4X_HEAD, 0) != Q4X_HEAD || fdatasync(d)) DIE("write"); for (int e = 0; e < NX; e += B) { if (pread(d, b, (size_t) SLOT * B, at + (off_t) e * SLOT) != (ssize_t) SLOT * B) DIE("read"); for (int i = 0; i < B; ++i) if (q4x_crc(b + (size_t) i * SLOT, SLOT) != h->crc[l][e + i]) DIE("layer %d expert %d reads back wrong", l, e + i); } } ++n; printf("layer %d: %d experts changed\n", l, ch); fflush(stdout); }
+    h->pad[0] = (uint32_t) n; if (pwrite(d, h, Q4X_HEAD, 0) != Q4X_HEAD || fdatasync(d)) DIE("write"); return 0; }

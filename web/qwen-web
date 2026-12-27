@@ -1,0 +1,105 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# qwen-web : Launch Qwen4-35B-A3B on the Google Pixel 11 Tensor G6 NPU with browser UI & OpenAI API.
+# Auto-detects 16 GB (73k ctx, 128-152 expert slots) vs 12 GB Pixel 11 (16k ctx, 32-64 expert slots).
+# Override with QWEN_MODEL_DIR, QWEN_CTX, QWEN_SLOTS, QWEN_SNAPS, QWEN_PORT, QWEN_MIN_MB, G6_CORE.
+set -euo pipefail
+O="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+M="${QWEN_MODEL_DIR:-$O/model}"
+P="${QWEN_PORT:-8106}"
+NAME="${QWEN_ALIAS:-Qwen4-35B-A3B}"
+
+if [ -n "${G6_CORE:-}" ]; then
+  C="$G6_CORE"
+elif [ -d "$O/../pixel-tensor-npu/core" ]; then
+  C="$(cd "$O/../pixel-tensor-npu/core" && pwd)"
+elif [ -d "$O/../Tensor_G6_runtime/core" ]; then
+  C="$(cd "$O/../Tensor_G6_runtime/core" && pwd)"
+else
+  echo "[missing libnpu_g6.so: set G6_CORE=/path/to/pixel-tensor-npu/core]"; exit 1
+fi
+
+TOT=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+if [ -n "${QWEN_CTX:-}" ]; then
+  CTX=$QWEN_CTX
+elif [ "$TOT" -ge 14000 ]; then
+  CTX=73720
+else
+  CTX=16384
+fi
+SNAPS=${QWEN_SNAPS:-$([ "$TOT" -ge 14000 ] && echo 9 || echo 3)}
+SL=${QWEN_SLOTS:-auto}
+DR=${QWEN_DRAFT:-1}
+ACM=${QWEN_ATCHAIN_MAX:-$(((CTX + 3) / 4))}
+
+if [ -n "${QWEN_MIN_MB:-}" ]; then
+  MIN=$QWEN_MIN_MB
+elif [ "$SL" != auto ]; then
+  MIN=$((1400 + CTX * 62 / 10240 + ACM * 23 / 1024 + SL * 32 + 1200))
+elif [ "$TOT" -ge 14000 ]; then
+  MIN=$((1400 + CTX * 62 / 10240 + ACM * 23 / 1024 + 128 * 32 + 1200))
+else
+  MIN=3800
+fi
+
+U="http://127.0.0.1:$P/"
+LOG="${TMPDIR:-/tmp}/qwen-web.log"
+PF="${TMPDIR:-/tmp}/qwen-web.$P.pid"
+
+up() { curl -s -m 2 "${U}health" 2>/dev/null | grep -q '"ok"'; }
+show() { "${BROWSER:-termux-open-url}" "$U" 2>/dev/null || su 0 -c "am start -a android.intent.action.VIEW -d $U" >/dev/null 2>&1 || true; echo "Open in your browser: $U"; }
+if up; then show; exit 0; fi
+
+for f in "$O/build/q4serve" "$O/build/guard" "$O/build/uclamp_exec" \
+         "$M/experts_ft.q4x" "$M/scales.q4s" "$M/ngram.q4.q4ng" "$M/vocab.gguf" \
+         "$M/slim/head.bin" "$M/slim/embed.bin" "$M/p1c/L39.p1" "$M/p1c/L40.p1" \
+         "$M/ctx/sp_a2s/p0.bin" "$M/npool/sp_at_chain_128k_fast/p0.bin" \
+         "$M/npool/sp_at_chain_64k_fast/p0.bin" "$M/npool/sp_dn_ftex_live/p0.bin" \
+         "$M/ft/sp_ft_exm2_loop/p0.bin" "$M/ft/sp_ft_exp16/p0.bin" \
+         "$M/eng/sp_mtp/p1.bin" "$M/eng/sp_hmm/p1.bin" "$M/eng/sp_ho/p1.bin" "$M/eng/sp_hm/p1.bin" "$M/eng/sp_ple/p1.bin"; do
+  [ -s "$f" ] || { echo "[missing: $f]"; exit 1; }
+done
+
+mem() { awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo; }
+[ "$(mem)" -lt "$MIN" ] && su 0 -c 'sync; echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null || true
+for i in $(seq 180); do
+  [ "$(mem)" -ge "$MIN" ] && break
+  [ "$i" = 1 ] && echo "[waiting for memory: $(mem) MB free, need $MIN MB, close big apps]"
+  sleep 1
+done
+[ "$(mem)" -ge "$MIN" ] || { echo "[only $(mem) MB free, need $MIN MB]"; exit 1; }
+
+echo "Loading $NAME on Tensor G6 NPU (ctx=$CTX, slots=$SL, snaps=$SNAPS)..."
+R=
+ask_stop() { g=$(cut -d' ' -f1 "$PF" 2>/dev/null || true); [ -n "$g" ] && su 0 -c "kill -TERM $g" 2>/dev/null || true; }
+trap 'echo; echo "stopping"; ask_stop' INT TERM HUP
+alive() { [ -n "$(jobs -rp)" ]; }
+
+setsid su 0 -c "cd '$O' && echo \$\$ > /dev/cpuset/top-app/tasks; \
+  G6_MPS=6 G6_WL_TPU=7 G6_WL_MEM=6 G6_TRANSPORT=direct \
+  QWEN_ATCHAIN=${QWEN_ATCHAIN:-1} QWEN_ATCHAIN_MAX=$ACM \
+  ATCHAIN_PROG='$M/npool/sp_at_chain_128k_fast' \
+  ATCHAIN64_PROG='$M/npool/sp_at_chain_64k_fast' \
+  QWEN_DNEX=${QWEN_DNEX:-1} DNEX_PROG='$M/npool/sp_dn_ftex_live' \
+  QWEN_GLOBAL_LRU=${QWEN_GLOBAL_LRU:-1} \
+  NPOOL_PROGS='$M/npool' QWEN_NPOOL=${QWEN_NPOOL:-1} \
+  LD_LIBRARY_PATH='$C:/system/lib64:/vendor/lib64' \
+  QWEN_QUIT_MS=${QWEN_QUIT_MS:-600000} \
+  exec '$O/build/guard' -t 86400 -w ${QWEN_WATCH:-$$} -p $P -f '$PF' -- \
+    '$O/build/uclamp_exec' 512 '$O/build/q4serve' \
+    --weights '$M/slim' --vocab '$M/vocab.gguf' \
+    --experts '$M/experts_ft.q4x' --scales '$M/scales.q4s' \
+    --ngram '$M/ngram.q4.q4ng' --progs '$M/eng' \
+    --split '$M/ctx' --p1 '$M/p1c' --draft $DR \
+    --loop '$M/ft/sp_ft_exm2_loop' --loop16 '$M/ft/sp_ft_exp16' \
+    --block 1024 --slots $SL --snapshots $SNAPS --ctx $CTX --port $P --alias '$NAME'" > "$LOG" 2>&1 & R=$!
+
+for i in $(seq 240); do
+  up && break
+  alive || { echo "[the server stopped:]"; tail -10 "$LOG"; exit 1; }
+  sleep 0.5
+done
+grep -h "experts per layer in memory" "$LOG" | sed "s/^.serve. //" || true
+show
+echo "Ctrl-C stops it. It also stops automatically 10 minutes after you close the page."
+while alive; do wait $R; done
+echo "[stopped, memory is free again]"

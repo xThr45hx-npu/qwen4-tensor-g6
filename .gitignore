@@ -1,0 +1,10 @@
+build/
+model/
+*.o
+*.q4x
+*.q4s
+*.q4ng
+*.p1
+*.bin
+*.gguf
+*.log
