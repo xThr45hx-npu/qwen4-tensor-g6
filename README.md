@@ -39,7 +39,7 @@ git clone https://github.com/xThr45hx-npu/pixel-tensor-npu.git
 make -C pixel-tensor-npu/core
 
 # 2. Clone and build qwen4-tensor-g6
-git clone https://github.com/Thr45hx/qwen4-tensor-g6.git
+git clone https://github.com/xThr45hx-npu/qwen4-tensor-g6.git
 cd qwen4-tensor-g6
 ./build.sh
 
