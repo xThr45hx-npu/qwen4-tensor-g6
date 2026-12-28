@@ -286,7 +286,7 @@ static void on_stop(int s) { (void)s; if (g_stop) _exit(1); g_stop = 1; }   // a
 static void soft_src(void *c, int l, int e, char *d) { q4sw_expert(q4sw_file(c, l), e, d); }
 static void wake(int on) { q4x_awake(X, on); if (M->ctx && !strcmp(M->name, "NPU")) q4npu_wake(M, on); }
 static int need(const char *n, int id) { if (qtok_find(TK, n) == id) return 0; fprintf(stderr, "[serve] the vocabulary has %s at another place\n", n); return 1; }
-/* how many experts per layer stay in memory: auto-scales from 152/128 (16 GB Pixel 11 Pro XL/Fold) down to 64/48/32 (12 GB Pixel 11) based on free RAM */
+/* how many experts per layer stay in memory: from 152/128 (Pixel 11 Pro XL, 16 GB) down to 32, depending on free RAM; not tested on a phone with less RAM */
 enum { SL_MIN = 32, SL_LOW = 128, SL_HIGH = 144, SL_HIGH_FT = 152, MB_BASE = 1770 /* engine + p1c + head/embed */, MB_KEEP = 1400 /* headroom for browser + snapshots + Android */ };
 static long mem_free(void) { FILE *f = fopen("/proc/meminfo", "r"); char l[128]; long k = 0; while (f && fgets(l, sizeof l, f)) if (sscanf(l, "MemAvailable: %ld kB", &k) == 1) break; if (f) fclose(f); return k / 1024; }
 static int pick_slots(int want, long mb, int layers, int is_ft) { const int hi = is_ft ? SL_HIGH_FT : SL_HIGH; const long sb = is_ft ? 794624L : (long)SLOT; const long kv_mb = (long)(CTX / 1024 * 6.0);

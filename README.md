@@ -16,15 +16,17 @@ Download the pre-packed Stage 3 self-distilled Tensor G6 model bundle here:
 - **Base Runtime:** Links `libnpu_g6` from [`xThr45hx-npu/pixel-tensor-npu`](https://github.com/xThr45hx-npu/pixel-tensor-npu).
 - **Base Model:** Qwen4-35B-A3B (Alibaba Qwen team).
 
-## Performance (Pixel 11, Tensor G6 NPU)
+## Performance (Pixel 11 Pro XL, 16 GB, Tensor G6 NPU)
 
-The same single model bundle auto-scales to both **16 GB** and **12 GB** Pixel 11 devices via `MemTotal` / `MemAvailable`:
+All numbers are from one phone, a Pixel 11 Pro XL with 16 GB. The rows with 64 and 48 slots are the same phone with smaller settings, one short run each (142 and 160 tokens).
 
-| Device Tier | Auto Config | RAM Held | Load Time | Decode Speed | Drafter Accept |
+On a phone with less than 14 GB of RAM the engine picks a smaller context and fewer slots by itself (`MemTotal` / `MemAvailable`). **That is not tested on such a phone yet.** Same model files either way.
+
+| Settings | Slots and context | RAM Held | Load Time | Decode Speed | Drafter Accept |
 |---|---|---|---|---|---|
-| **16 GB** Pixel 11 Pro XL / Fold | `128–152` slots, `73,720` ctx (`131k` opt.) | `~6.2 GB` | `1.5–4.2 s` | **`20.2 – 24.1 tok/s`** | **`70 – 86%`** |
-| **12 GB** Pixel 11 (64 slots) | `64` slots, `16,384` ctx, `3` snaps | **`~4.25 GB`** | `0.9 s` | **`14.8 tok/s`** | `67.1%` |
-| **12 GB** Pixel 11 (48 slots) | `48` slots, `16,384` ctx, `3` snaps | **`~3.67 GB`** | `1.6 s` | **`11.1 tok/s`** | `57.4%` |
+| **Default** | `128–152` slots, `73,720` ctx (`131k` opt.) | `~6.2 GB` | `1.5–4.2 s` | **`20.2 – 24.1 tok/s`** | **`70 – 86%`** |
+| Smaller | `64` slots, `16,384` ctx, `3` snaps | **`~4.25 GB`** | `0.9 s` | **`14.8 tok/s`** | `67.1%` |
+| Smallest | `48` slots, `16,384` ctx, `3` snaps | **`~3.67 GB`** | `1.6 s` | **`11.1 tok/s`** | `57.4%` |
 
 **21.5-minute continuous battery endurance (Pixel 11 Pro XL, unplugged):**
 - `21,022 tokens` nonstop in `21m 28.9s` → **`16.3 tok/s`** sustained average (`86.2%` drafter accept, `0` crashes)
@@ -55,8 +57,8 @@ hf download xThr45hx/Qwen4-35B-A3B-Tensor_G6 --local-dir ./model
 
 ### Optional Overrides
 ```sh
-QWEN_CTX=131072 ./web/qwen-web          # Full 128k context on 16 GB Pixel 11
-QWEN_CTX=32768 QWEN_SLOTS=64 ./web/qwen-web  # Custom 12 GB tuning
+QWEN_CTX=131072 ./web/qwen-web          # Full 128k context (16 GB phone)
+QWEN_CTX=32768 QWEN_SLOTS=64 ./web/qwen-web  # Less memory
 ```
 
 ## License

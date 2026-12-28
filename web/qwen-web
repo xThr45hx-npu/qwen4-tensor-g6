@@ -1,6 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # qwen-web : Launch Qwen4-35B-A3B on the Google Pixel 11 Tensor G6 NPU with browser UI & OpenAI API.
-# Auto-detects 16 GB (73k ctx, 128-152 expert slots) vs 12 GB Pixel 11 (16k ctx, 32-64 expert slots).
+# 16 GB phone: 73k ctx, 128-152 expert slots. Less than 14 GB: 16k ctx and fewer slots (not tested on such a phone yet).
 # Override with QWEN_MODEL_DIR, QWEN_CTX, QWEN_SLOTS, QWEN_SNAPS, QWEN_PORT, QWEN_MIN_MB, G6_CORE.
 set -euo pipefail
 O="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
