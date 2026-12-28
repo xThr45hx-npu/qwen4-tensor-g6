@@ -12,7 +12,7 @@ Download the pre-packed Stage 3 self-distilled Tensor G6 model bundle here:
 ## Credits
 
 - **Author:** `xThr45hx`
-- **FreeTPU (Apache-2.0):** Credit to **FreeTPU** ([`Thr45hx/freetpu`](https://github.com/Thr45hx/freetpu) / upstream FreeTPU) for the clean-room bare-metal Tensor G6 ISA, MXU/RV64 compiler workflow, and the FreeTPU 2-bit expert tile layout (`order=2`, `794,624 B/slot`, `q4_ft_pack.h`, `q4x_to_ft.c`, `sp_ft_exm2_loop`, `sp_ft_exp16`, `sp_dn_ftex_live`, `sp_at_chain_*`).
+- **FreeTPU (Apache-2.0):** Credit to **FreeTPU** ([freesilicon/freetpu](https://github.com/freesilicon/freetpu)) for the clean-room bare-metal Tensor G6 ISA, MXU/RV64 compiler workflow, and the FreeTPU 2-bit expert tile layout (`order=2`, `794,624 B/slot`, `q4_ft_pack.h`, `q4x_to_ft.c`, `sp_ft_exm2_loop`, `sp_ft_exp16`, `sp_dn_ftex_live`, `sp_at_chain_*`).
 - **Base Runtime:** Links `libnpu_g6` from [`xThr45hx-npu/pixel-tensor-npu`](https://github.com/xThr45hx-npu/pixel-tensor-npu).
 - **Base Model:** Qwen4-35B-A3B (Alibaba Qwen team).
 
