@@ -1,5 +1,5 @@
 // guard — runs ONE heavy program and never leaves it behind.   guard -t SECONDS [-w PID] [-p PORT] [-f PIDFILE] -- program args...
-// The program is stopped (TERM, after 20 s KILL) when: guard gets TERM / INT / HUP, the time is over, guard's own parent dies, or process PID (the heavy-gate) is gone. If guard itself is killed hard, the kernel sends the program a TERM
+// The program is stopped (TERM, after 20 s KILL) when: guard gets TERM / INT / HUP, the time is over, guard's own parent dies, or process PID is gone. If guard itself is killed hard, the kernel sends the program a TERM
 // (PR_SET_PDEATHSIG). guard returns only after the program is gone and its memory is freed (reaped). -p: refuse to start when somebody already listens there, and check afterwards that the port is free. -f: "guardpid programpid".
 // Why: Android's toybox `timeout` dies on TERM without passing it on; a 6 GB server stayed behind on 2026-12-24.
 #include <arpa/inet.h>

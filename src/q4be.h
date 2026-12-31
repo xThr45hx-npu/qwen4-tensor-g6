@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 enum { D = 2048, NL = 40, NX = 256, NU = 8, VOC = 248320, CELLS = 4096, CELLS16 = 16384 /* K_APOST16 */, SLOT = 843776, CB = 0x20000, LG = 0x10000, WA = 0x44000, XBYTES = 0x21000, YBYTES = 0x45000, ROWB = 2 * D * 4 };
-enum { K_DN, K_AT, K_PLE, K_HD, K_EX, K_DN16, K_AT16, K_EX16, K_MF, K_HM, K_HO, K_APRE, K_APOST, K_APRE16, K_APOST16, K_APOST16S, K_ATCHAIN, K_ATCHAIN64, K_DNEX, K_N };      /* K_ATCHAIN = 128k single-submit attention; K_ATCHAIN64 = <=64k skip-WK1; K_DNEX = single-submit DN+EX */
+enum { K_DN, K_AT, K_PLE, K_HD, K_EX, K_DN16, K_AT16, K_EX16, K_MF, K_HM, K_HO, K_APRE, K_APOST, K_APRE16, K_APOST16, K_APOST16S, K_ATCHAIN, K_ATCHAIN64, K_DNEX, K_PICK, K_KVADD, K_PREP, K_DNEX3, K_8DN, K_8AT, K_8PLE, K_8HM, K_8HO, K_8EX, K_8ADD, K_8Y, K_8PICK, K_N };      /* K_8..: 8 words per pass (q4w8.h) */
 enum { PT = 16, XROW0 = 4096, XB16 = PT * D * 4, EXP16 = 16 };                /* words per piece; loop for prompts: where its rows start, bytes of one block of rows, blocks per call that we use */
 enum { MTP = 40 };                                                           /* the drafter's own layer: attention, with 256 experts of its own */
 #define IS_AT(l) ((l) % 4 == 3 || (l) == MTP)
@@ -23,8 +23,18 @@ struct q4be {
     void * npu_dev;                                                             /* g6_dev * when running on the G6 NPU, else NULL */
     int has_atchain;                                                            /* bit 0: 128k K_ATCHAIN bound; bit 1: 64k K_ATCHAIN64 (skip-WK1) bound */
     void * (*p1_host)(q4be *, int layer);                                       /* host VA of layer's unified p1 buffer (ATC_P1_TOTAL bytes for attention layers) */
+    void * (*w_buf)(q4be *, int layer);                                         /* g6_buf * of all weights of a layer */
+    void * (*wk_buf)(q4be *, int layer);                                        /* g6_buf * of layer's index keys for writing (2 x 2,228,224 B inside its weights), else NULL */
     int has_dnex;                                                               /* 1: K_DNEX (single-submit DeltaNet + Experts) bound */
     uint64_t h256_off;                                                          /* >0: byte offset of 32 KB Sylvester h256 inside slots (FreeTPU experts, expert=794624) */
+    int has_atex;                                                               /* bit 0: 128k AT+EX bound; bit 1: 64k AT+EX bound */
+    int has_exwt;                                                               /* 1: sp_ft_exm2_wt bound (writes Wt+meta to Y+0x40000) */
+    int has_pick, has_kvadd, has_prep;                                          /* standalone RV64GCV control-core ops */
+    size_t op_min_in0, op_min_in1, op_min_out;                                  /* template port minimum sizes (for Tachyon) */
+    int has_dnex3;                                                              /* 1: K_DNEX3 (multi-layer DN+EX) bound to shared zero-copy wgrp[] */
+    size_t dn3_stride;                                                          /* aligned per-layer p1 stride inside wgrp[b] */
+    int has_w8;                                                                 /* 1: the programs for 8 words are bound (QWEN_W8 = their folder) */
+    int direct;                                                                 /* 1: the storage writes missing experts straight into b->slots (O_DIRECT), 0: through the CPU */
 };
 /* the choice of the experts: ONE rule for the loop on the NPU, the software and the engine (PROGRAMS.md section 5) */
 void q4_top8(const float * lg, int * ix);

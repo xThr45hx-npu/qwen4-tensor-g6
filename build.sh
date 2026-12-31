@@ -19,20 +19,17 @@ fi
 
 CF="-O3 -g -fno-omit-frame-pointer -march=armv8.7-a+i8mm+bf16+fp16+crc -D_GNU_SOURCE -Wno-macro-redefined -Wall -Wextra -Wno-misleading-indentation -Wno-missing-field-initializers"
 
-for s in q4draft q4prompt q4sess q4sw q4head q4k q4rows q4w q4x qtok qchat qjson; do
-  clang $CF -c -o "$O/$s.o" "src/$s.c" &
-done
-clang $CF -DQ4_HAS_NPOOL -DNPOOL_DEFAULT_DIR="\"model/npool\"" -I"$C/include" -c -o "$O/q4ctx.o" src/q4ctx.c &
-clang $CF -DQ4_HAS_NPOOL -DNPOOL_DEFAULT_DIR="\"model/npool\"" -I"$C/include" -c -o "$O/q4eng.o" src/q4eng.c &
-clang $CF -I"$C/include" -c -o "$O/q4npool.o" src/q4npool.c &
-clang $CF -I"$C/include" -c -o "$O/q4npu.o" src/q4npu.c &
-wait
+# Does this libnpu_g6 tell the TPU address of a buffer? Then missing experts go from the storage straight into the TPU's memory.
+if grep -q 'unsigned long long va' "$C/include/npu_g6.h"; then CF="$CF -DG6_HAS_ADDRESS"; fi
 
-E="$O/q4eng.o $O/q4draft.o $O/q4prompt.o $O/q4rows.o $O/q4x.o $O/q4w.o $O/q4k.o"
-clang $CF -DWEBUI="\"$PWD/src/webui.html\"" -I"$C/include" -o "$O/q4serve" \
-  src/q4serve.c src/cJSON.c $E "$O/q4ctx.o" "$O/q4npool.o" "$O/q4sess.o" "$O/q4npu.o" \
-  "$O/q4head.o" "$O/q4sw.o" "$O/qtok.o" "$O/qchat.o" "$O/qjson.o" \
-  -L"$C" -lnpu_g6 -lm -lpthread
+E=(q4eng q4w8 q4fl q4ctx q4npool q4npu q4pick q4pexp q4draft q4prompt q4sess q4sw q4head q4k q4rows q4w q4x qtok qchat qjson cJSON)
+P=()
+for s in "${E[@]}"; do
+  clang $CF -DQ4_HAS_NPOOL -DNPOOL_DEFAULT_DIR='"model/npool"' -I"$C/include" -Isrc -c -o "$O/$s.o" "src/$s.c" & P+=($!)
+done
+for p in "${P[@]}"; do wait "$p"; done
+clang $CF -DWEBUI="\"$PWD/src/webui.html\"" -I"$C/include" -Isrc -o "$O/q4serve" \
+  src/q4serve.c $(printf "$O/%s.o " "${E[@]}") -L"$C" -lnpu_g6 -lm -ldl -lpthread
 
 clang -O2 -Wall -o "$O/guard" src/guard.c
 clang -O2 -Wall -o "$O/uclamp_exec" src/uclamp_exec.c

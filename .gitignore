@@ -8,3 +8,5 @@ model/
 *.bin
 *.gguf
 *.log
+state/
+*.csv

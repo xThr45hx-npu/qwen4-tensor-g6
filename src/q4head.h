@@ -12,6 +12,6 @@ int32_t q4h_pick(const q4cand c[Q4_CAND], q4samp * p, const int32_t * recent, in
 typedef struct { int n, roll; int32_t id[Q4_CAND]; float l[Q4_CAND]; double p[Q4_CAND]; } q4dist;      /* roll: 0 = nothing to draw (greedy, or only one word left) */
 void q4h_dist(const q4cand c[Q4_CAND], const q4samp * p, const int32_t * recent, int n, const int32_t * ban, int nban, q4dist * d);
 void q4h_only(q4dist * d, int32_t id);                                                        /* this word for certain */
-int32_t q4h_draw(const q4dist * d, q4samp * p);
+int32_t q4h_draw(const q4dist * d, q4samp * p); double q4h_unit(q4samp * p);                 /* the next random number, 0 .. 1 */
 /* the drafter drew `guess` out of g; m = the model's own distribution for this place. The word that comes out follows m exactly, whatever g is (kept with chance min(1, m / g), otherwise drawn from what m has more than g). It equals `guess` if the guess was kept */
 int32_t q4h_verify(const q4dist * m, const q4dist * g, int32_t guess, q4samp * p);

@@ -78,7 +78,29 @@ typedef struct __attribute__((aligned(64))) {
     int32_t  cnt[1024];
     float    qrot_tmp[8][128];
     float    ikr_tmp[2][128];
+
+    /* --- Chained FreeTPU expert control + outputs (4 KB-aligned tail, zero impact on middle offsets) --- */
+    uint8_t  _pad_ex[128];
+    struct __attribute__((aligned(4096))) {
+        int16_t  tab[256];      /* +0x000: 512 B — registered directly with q4x_table(x, l, ctrl->ex.tab) */
+        uint32_t words;         /* +0x200: 1 or 2 */
+        uint32_t seq;           /* +0x204: unique non-MARK stamp copied to ex_meta->seq */
+        uint32_t enable;        /* +0x208: 1 = run experts after Stage 2, 0 = skip (e.g. q4d_fill) */
+        uint32_t pad0;          /* +0x20C */
+        uint64_t h256_off;      /* +0x210: byte offset of 32 KB h256 inside b->slots */
+        uint8_t  pad[4096 - 0x218];
+    } ex;                       /* at ATC_EX_CTRL_OFF = 0x8D000 */
+    uint8_t  ex_wt[4096] __attribute__((aligned(4096)));    /* at ATC_EX_WT_OFF = 0x8E000: +0 Wt[2][16], +128 dnex_meta_t */
+    uint8_t  ex_Y[282624] __attribute__((aligned(4096)));   /* at ATC_EX_Y_OFF  = 0x8F000: YBYTES (16*16384 + tail) */
 } at_chain_ctrl;
+
+#define ATC_EX_CTRL_OFF  0x8D000u
+#define ATC_EX_WT_OFF    0x8E000u
+#define ATC_EX_Y_OFF     0x8F000u
+#define ATC_FTEX_SLOT_BYTES 794624u
+#define ATC_EX_ROW_BYTES    16384u
+#define ATC_EX_META_OFF     128u
+#define ATC_EX_MARK         0x7FC1A5E3u
 
 /* kv_buf layout helpers (in[7], per layer):
  *   codes  : [max_pools][2048] uint8

@@ -9,5 +9,10 @@ q4rows * q4r_open(const char * dir, const char * table, char * err, uint64_t err
 int q4r_embed(void * r, int tok, float * row);                       /* 2,048 values */
 void q4r_ahead(q4rows * r, const int32_t * row16, int words);        /* starts to read the 16 rows of so many words (1 .. 1024, copied); q4r_ngram, asked in the same order, then only waits */
 int q4r_ngram(void * r, const int32_t * row16, float * out);         /* 16 x 128 values; 0 = ok */
+int q4r_embed_raw(void * r, int tok, uint8_t * dst2056);             /* raw f16 scale at +0, i8[2048] at +8 (zero CPU math) */
+int q4r_ngram_raw(void * r, const int32_t * row16, uint8_t * dst, int stride, uint32_t * out_bits, uint32_t * out_flags); /* raw 16 records (zero CPU unpack/Hadamard) */
+enum { Q4R_REC = 130, Q4R_BLOCK = 1024 * 16 * Q4R_REC };              /* distance of two records in memory */
+void q4r_into(q4rows * r, uint8_t * buf);                            /* from now on the records of q4r_ahead land here (Q4R_BLOCK bytes, a buffer of the NPU): word w at w * 16 * Q4R_REC */
+int q4r_block(q4rows * r, int from, int n, uint32_t * flags);        /* waits until the records of the words from .. from + n - 1 of the last q4r_ahead are there; not 0 = read error, or a table that is not in 4 bits */
 uint64_t q4r_have(q4rows * r);                                       /* rows that are in the file; less than all only if Q4_PARTIAL=1 (table still growing) */
 void q4r_close(q4rows * r); double q4r_wait_ms(q4rows * r, long * calls);

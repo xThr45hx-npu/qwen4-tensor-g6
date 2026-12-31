@@ -20,6 +20,9 @@ int q4e_has_drafter(const q4eng * e);
 const float * q4e_dh(q4eng * e, int word); const uint16_t * q4e_dfilter(q4eng * e, int word);
 int q4e_pos(const q4eng * e); const int32_t * q4e_tokens(const q4eng * e);
 const float * q4e_h(q4eng * e, int word); const uint16_t * q4e_filter(q4eng * e, int word);      /* output of the head program: rotated input of the output matrix, bf16 scores of the 2-bit matrix */
+#include "q4draw.h"
+q4draw_in * q4e_draw_in(q4eng * e, int who); const q4draw_out * q4e_drawn(const q4eng * e, int who); const q4draw_out * q4e_draw_again(q4eng * e, int who);      /* the final draw on the NPU, see q4eng.c */
+const void * q4e_cand(const q4eng * e, int word); const void * q4e_dcand(const q4eng * e, int word); /* NPU sp_q4pick top-64 q4cand[64], or NULL if software */
 typedef struct q4snap q4snap;                                             /* everything a text has left behind: 30 states with histories (17 MB on the NPU), keys and values (5.3 KB per word) */
 const void * q4e_snapdata(const q4snap * s);                              /* tests */
 q4snap * q4e_save(q4eng * e, q4snap * old); void q4e_snapfree(q4snap * s); int q4e_snappos(const q4snap * s); size_t q4e_snapfixed(const q4eng * e); /* states of a snapshot: the same size for every text */ size_t q4e_snapown(const q4eng * e, const q4snap * s);      /* save: between passes; old = its memory is used again, or NULL */

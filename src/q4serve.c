@@ -21,6 +21,11 @@
 #include <time.h>
 #include <unistd.h>
 #include "cJSON.h"
+#include "q4w8.h"
+#include <sys/stat.h>
+#include "q4fl.h"
+#include "q4eng_i.h"
+#include "q4ctx.h"
 #include "q4eng.h"
 #include "q4head.h"
 #include "q4k.h"
@@ -34,7 +39,7 @@
 
 #define MAX_HDR (64 * 1024)
 #define MAX_BODY (64 * 1024 * 1024)
-static q4sess *S; static q4eng *E; static q4be *M; static q4x *X; static q4rows *RW; static q4head HD; static qtok *TK; static const char *ALIAS = "qwen4-35b-a3b";
+static q4sess *S; static q4eng *E; static q4be *M; static q4x *X; static q4rows *RW; static qtok *TK; static const char *ALIAS = "qwen4-35b-a3b";
 static int CTX = 73720;      // tokens a chat may have (--ctx, QWEN_CTX in the start script; at most Q4_MAXPOS = 131072)
 enum { T_END = 248046, T_EOS = 248044, T_TH = 248068, T_TH_END = 248069, T_CALL = 248058, T_CALL_END = 248059 };      // <|im_end|> <|endoftext|> <think> </think> <tool_call> </tool_call>; checked against the vocabulary at the start
 enum { ROOM = 32 };   // fewer free tokens than this: the conversation is full, no new answer is started
@@ -113,8 +118,10 @@ static int read_request(req *r) {
 }
 
 // ---------------- the next word: best 64 by the 2-bit scores, exact rows, sampling (q4head)
-static void next_dist(int row, const q4samp *p, const int32_t *recent, int nrec, const int32_t *ban, int nban, q4dist *d) { q4cand c[Q4_CAND]; q4h_best(&HD, q4e_h(E, row), q4e_filter(E, row), c); q4h_dist(c, p, recent, nrec, ban, nban, d); }
-static void guess_dist(const q4samp *p, const int32_t *recent, int nrec, const int32_t *ban, int nban, q4dist *d) { q4cand c[Q4_CAND]; const int t = q4e_drow(E); q4h_best(&HD, q4e_dh(E, t), q4e_dfilter(E, t), c); q4h_dist(c, p, recent, nrec, ban, nban, d); }
+// settings of the final draw for the NPU (q4draw.h): row 0 = the word behind seq, row 1 = the word behind a guess that is kept
+static void draw_set(q4draw_in *a, const q4samp *p, const int32_t *seq, int ns, int think0, int think1, int32_t guess, const q4draw_dist *g, int alone) { static const int32_t NEVER[] = { 248045, T_TH }, THINK[] = { 248045, T_TH, T_CALL, T_CALL_END };      // tokens that make no sense at this place
+  if (!a) return; a->rows = 2; a->top_k = p->top_k > 0 ? (uint32_t)p->top_k : 0; a->temp = p->temp; a->top_p = p->top_p; a->min_p = p->min_p; a->rep = p->rep > 0 ? p->rep : 1; a->guess = guess; a->alone = (uint32_t)alone; a->seed = p->seed; const int most = p->rep_n < Q4DRAW_REC ? p->rep_n : Q4DRAW_REC, n = a->rep == 1 || most <= 0 ? 0 : ns < most ? ns : most; a->nrec = (uint32_t)n; a->skip1 = n && n == most; memcpy(a->rec, seq + ns - n, (size_t)n * 4);
+  for (int t = 0; t < 2; ++t) { const int th = t ? think1 : think0; a->nban[t] = th ? 4 : 2; memcpy(a->ban[t], th ? THINK : NEVER, th ? sizeof THINK : sizeof NEVER); } if (g) a->g = *g; else a->g.n = 0; }
 static FILE *TR;   // Q4_TRACE=file (tests): one line per written word: request, place, word, second best, their distance, row of the pass it was read from, guess
 
 // ---------------- generation output: reasoning / content / tool-call split, UTF-8 safe streaming, stop strings
@@ -196,10 +203,47 @@ static int reading(void *u, int done, int total) {
   rd *d = u; d->total = total; if (g_stop || gone(d->r)) return 1; if (d->known < 0) { d->known = done; d->t0 = now_ms(); } if (!d->g->stream || (!d->open && total - done <= 1024)) return 0; open_stream(d);
   told(d, done);
   return gone(d->r); }
+// ---------------- writing with the block drafter (DFlash2, q4fl.h) and passes of up to 8 words (q4w8.h): every request, unless it asks for "exact": true (or the server runs with QWEN_EXACT=1): those take the way of before the block drafter and give its answers letter for letter.
+// How a word's chances are rounded depends a little on how many words share a pass, so two words that are nearly tied can come out the other way round than in a pass of one word.
+// Every place of the text has a random number of its own (seed + place), Qwen4's own chances and that number say which word stands there, and a guess only counts if it is that word: guesses change how fast it goes, not what is drawn
+static q4w8 *W8; static q4fl *FL; static FILE *USE; static int SYS = -1; /* token "system" */
+/* When too few guesses are right (stories), a pass of the block drafter costs more than it brings: then the answer goes on with passes of 2 words and Qwen4's own drafter, as before. When nearly all of those guesses are right (code after the story), it comes back.
+   Measured 12-30, the same memory for both: share of right guesses 45 % = 8 to 12 % slower than the way before, 73 % = 50 % faster */
+static double LOW = 0.55, BACK = 0.85; enum { BACK_AFTER = 40, SWITCHES = 6 };
+typedef struct { int ngen, nthink, passes, guesses, kept, gear[3], low, turns; double missing, load_ms, tpu_ms, pick_ms; } wrote;
+static uint64_t mix(uint64_t s, int place) { uint64_t z = s + 0x9E3779B97F4A7C15ull * ((uint64_t)place + 1); z = (z ^ z >> 30) * 0xBF58476D1CE4E5B9ull; z = (z ^ z >> 27) * 0x94D049BB133111EBull; z ^= z >> 31; return z ? z : 1; }
+static int write_fast(req *r, gen *g, const q4samp *sp, int32_t *seq, int *pns, int maxt, int budget, int guessing, wrote *w) {      // seq[0 .. ns - 1): read; the last word of seq is not. 0 or -1
+  static const int32_t NEVER[] = { 248045, T_TH }, THINK[] = { 248045, T_TH, T_CALL, T_CALL_END }; int ns = *pns, bad = 0; q4w8_stat s0; q4w8_stats(W8, &s0, 1); w->low = 0; ++w->turns; q4w8_flash(W8, FL); q4fl_fresh(FL); bad = q4w8_enter(W8);
+  while (!bad && !g->finished && !gone(r) && !g_stop) {
+    if (guessing && w->turns <= SWITCHES && q4fl_low(FL, LOW)) { w->low = 1; break; }
+    if (!q4w8_fits(W8, ns)) { g->finished = 1; g->finish = "length"; break; }      // the last 8 places of the memory of a chat
+    if (w->ngen >= maxt) { g->finished = 1; g->finish = "length"; break; }
+    const double z = now_ms(); int G = guessing ? q4fl_gear(FL) : 0, k = 0, hits = 0; if (G > maxt - w->ngen - 1) G = maxt - w->ngen - 1; if (G > CTX - ns - 1) G = CTX - ns - 1; if (G < 0) G = 0;
+    int32_t t[8] = { seq[ns - 1] }, id[8]; if ((bad = (G && q4fl_guess(FL, t[0], ns - 1, G, t + 1)) || q4w8_pass(W8, t, G + 1) || q4w8_check(W8, id, NULL))) break; ++w->passes; ++w->gear[G > 3 ? 0 : G > 1 ? 1 : 2];
+    for (int row = 0; row <= G; ++row) { k = row + 1; int32_t tok; const int think = g->mode == 1;
+      if (think && budget >= 0 && w->nthink >= budget) tok = T_TH_END; else { q4dist d; q4samp q = *sp; q.seed = mix(sp->seed, ns); const int nr = ns < sp->rep_n ? ns : sp->rep_n; q4h_dist(q4w8_cands(W8, row), sp, seq + ns - nr, nr, think ? THINK : NEVER, think ? 4 : 2, &d); q4samp z = q; tok = q4h_draw(&d, &q);
+        if (TR) { q4dist a; q4samp o = *sp; o.temp = 1; o.top_p = 1; o.min_p = 0; o.top_k = 6; q4h_dist(q4w8_cands(W8, row), &o, seq + ns - nr, nr, think ? THINK : NEVER, think ? 4 : 2, &a); fprintf(TR, "D %d %d %.6f %d", w->ngen, tok, d.roll ? q4h_unit(&z) : -1.0, d.n); for (int i = 0; i < d.n && i < 20; ++i) fprintf(TR, " %d:%.6f", d.id[i], d.p[i]); fprintf(TR, " |"); for (int i = 0; i < a.n; ++i) fprintf(TR, " %d:%.4f", a.id[i], a.l[i]); fputc('\n', TR); } }
+      if (TR) fprintf(TR, "F %d %d %d %d\n", w->ngen, tok, row, row < G ? t[row + 1] : -1);
+      if (tok == T_END || tok == T_EOS) { g->finished = 1; g->finish = "stop"; break; }
+      if (g->mode == 1) ++w->nthink; seq[ns++] = tok; ++w->ngen; on_token(g, tok); const int hit = row < G && tok == t[row + 1]; if (row < G) { ++w->guesses; w->kept += hit; hits += hit; }
+      if (g->finished || gone(r) || g_stop) break; if (w->ngen >= maxt) { g->finished = 1; g->finish = "length"; break; } if (!hit) break; }
+    if ((bad = q4w8_accept(W8, k) || q4s_took(S, t, k))) break; if (G) q4fl_seen(FL, G, hits, now_ms() - z);      // only the words up to here count: a stop in the middle of a pass leaves nothing behind
+  }
+  if (!bad) bad = q4w8_leave(W8); q4w8_stats(W8, &s0, 1); w->missing += (double)s0.missing; w->load_ms += s0.load_ms; w->tpu_ms += s0.tpu_ms; w->pick_ms += s0.pick_ms; if (bad) { q4w8_abort(W8); q4s_forget(S); g->finish = "error"; } if (TR) fflush(TR); *pns = ns; return bad ? -1 : 0;
+}
+static double heat(const char *zone) { static char p[2][80]; const int k = zone[0] == 'q'; if (!p[k][0]) for (int i = 0; i < 80 && !p[k][0]; ++i) { char q[80], t[64] = ""; snprintf(q, sizeof q, "/sys/class/thermal/thermal_zone%d/type", i); FILE *f = fopen(q, "r"); if (!f) continue; if (fgets(t, sizeof t, f) && !strncmp(t, zone, strlen(zone))) snprintf(p[k], sizeof p[k], "/sys/class/thermal/thermal_zone%d/temp", i); fclose(f); } FILE *f = p[k][0] ? fopen(p[k], "r") : NULL; double v = 0; if (f) { if (fscanf(f, "%lf", &v) != 1) v = 0; fclose(f); } return v / 1000; }
+// one line per answer, numbers only, nothing of what was said: QWEN_LOG=<file>
+static void note_use(const char *way, double temp, int np, int nread, double read_ms, int ngen, double ms, double passes, const int *gear, double kept, double missing, double cpu, const char *fin, double b0, double q0) {
+  if (!USE || ngen < 1) return; const time_t t = time(NULL); struct tm m; char d[32]; localtime_r(&t, &m); strftime(d, sizeof d, "%Y-%m-%d %H:%M:%S", &m); fseek(USE, 0, SEEK_END); if (!ftell(USE)) fputs("time,way,temperature_setting,prompt_words,read_words,read_ms,written,tokens_per_s,words_per_pass,passes_8,passes_4,passes_2,guesses_kept_percent,experts_missing_per_pass,cpu_ms_per_word,end,phone_c_start,phone_c_end,battery_c_start,battery_c_end\n", USE);
+  fprintf(USE, "%s,%s,%.2f,%d,%d,%.0f,%d,%.2f,%.3f,%d,%d,%d,%.1f,%.1f,%.2f,%s,%.1f,%.1f,%.1f,%.1f\n", d, way, temp, np, nread, read_ms, ngen, ngen * 1e3 / (ms + 1e-9), ngen / (passes + 1e-9), gear ? gear[0] : 0, gear ? gear[1] : 0, gear ? gear[2] : 0, kept, missing, cpu, fin ? fin : "?", q0, heat("quiet_therm"), b0, heat("battery")); fflush(USE); }
+// the word before which a system text (seq[from .. to)) begins to change from day to day and from folder to folder: looked for in its last 1,500 words
+static int same_until(const int32_t *seq, int from, int to) { static const char *W[] = { "Today's date", "Current date", "current date", "<env>", "Working directory", "working directory:" }; const int a = to - 1500 > from ? to - 1500 : from; char *t = malloc((size_t)(to - a) * 64 + 1); int *at = malloc((size_t)(to - a + 1) * sizeof *at); if (!t || !at) { free(t); free(at); return to - 400; } size_t n = 0; for (int i = a; i < to; ++i) { at[i - a] = (int)n; int k; const char *p = qtok_piece(TK, seq[i], &k); if (k > 64) k = 64; memcpy(t + n, p, (size_t)k); n += (size_t)k; } at[to - a] = (int)n; t[n] = 0;
+  size_t first = n; for (size_t i = 0; i < sizeof W / sizeof *W; ++i) { const char *z = memmem(t, n, W[i], strlen(W[i])); if (z && (size_t)(z - t) < first) first = (size_t)(z - t); } int i = 0; while (i < to - a && at[i + 1] <= (int)first) ++i; const int b = first < n && a + i > from ? a + i : to - 400; free(t); free(at); return b; }
 static void handle_chat(req *r) {
   char err[512] = ""; js *q = r->body ? js_parse(r->body, r->body_len, err, sizeof err) : NULL; cJSON *body = q ? cJSON_Parse(r->body) : NULL; if (!body) { send_err(r, 400, "invalid JSON body: %s", err); js_free(q); return; }
   const js *tools = js_get(q, "tools"), *kw = js_get(q, "chat_template_kwargs"); int budget = -1, effort = QE_OFF; if (js_get(q, "reasoning_effort") || js_get(q, "enable_thinking")) effort = qchat_effort(q, err, sizeof err); else if (js_get(kw, "reasoning_effort") || js_get(kw, "enable_thinking")) effort = qchat_effort(kw, err, sizeof err); if (effort < 0) { send_err(r, 400, "%s", err); goto bye; }
-  { const cJSON *rb = cJSON_GetObjectItemCaseSensitive(body, "reasoning_budget_tokens"); if (cJSON_IsNumber(rb)) budget = rb->valueint; } if (r->body_len / 64 > (size_t)CTX) { send_full(r, (int)(r->body_len / 4), CTX); goto bye; }
+  { const cJSON *rb = cJSON_GetObjectItemCaseSensitive(body, "reasoning_budget_tokens"); if (cJSON_IsNumber(rb)) budget = rb->valueint;
+    /* an agent (OpenCode) that has no level chosen sends none: think a little, as with "low" */ if (tools && !js_get(q, "reasoning_effort") && !js_get(q, "enable_thinking") && !kw) { effort = QE_LOW; if (budget < 0) budget = 3000; } } if (r->body_len / 64 > (size_t)CTX) { send_full(r, (int)(r->body_len / 4), CTX); goto bye; }
   const qc_opts co = { effort, !js_bool(js_get(kw, "preserve_thinking"), 1), 0, SAID, nsaid }; qc_seg *sg; const int nsg = qchat_segs(js_get(q, "messages"), tools, &co, &sg, err, sizeof err); if (nsg < 0) { send_err(r, 400, "%s", err); goto bye; }
   int mark = 0; int32_t *ids; const int np = qchat_ids(TK, sg, nsg, &ids); { int k = 0; while (k < nsg && !(sg[k].special && !strcmp(sg[k].text, "<|im_end|>\n"))) ++k; int32_t *t; if (k < nsg) { mark = qchat_ids(TK, sg, k + 1, &t); free(t); } } qchat_free(sg, nsg);      // mark: end of the frame (effort, tools), the same for every chat with these tools
   if (np + ROOM > CTX) { send_full(r, np, CTX); free(ids); goto bye; }
@@ -213,28 +257,36 @@ static void handle_chat(req *r) {
   for (int i = 0; i < g.nstops; ++i) if (strlen(g.stops[i]) - 1 > g.stop_hold) g.stop_hold = strlen(g.stops[i]) - 1;
   int32_t *seq = malloc(sizeof(int32_t) * (size_t)(np + maxt + 1)); memcpy(seq, ids, sizeof(int32_t) * (size_t)np); free(ids);
   const int spec = q4e_has_drafter(E) && !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(body, "speculative")); q4e_drafter(E, spec); q4e_early(E, cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(body, "early_look")));   // early_look: tests, see q4eng.h
-  const double t0 = now_ms(), c0 = cpu_ms(); q4s_info pi = { 0 }; rd rs = { r, &g, cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(body, "return_progress")), -1, 0, np, 0, 0 }; q4c_stat cz; q4c_stats(q4e_ctx(E), -1, &cz, 1); RD = &rs; const int rc = q4s_prompt(S, seq, np, mark, reading, &rs, &pi); RD = NULL; const double t1 = now_ms(), c1 = cpu_ms();
-  fprintf(stderr, "[serve] prompt %d tokens: %d known (%s), %d read in %.0f ms (CPU %.0f ms); effort %d budget %d temp %.2f max %d%s\n", np, pi.kept, pi.how ? pi.how : "-", pi.read, t1 - t0, c1 - c0, effort, budget, sp.temp, maxt, rc == -2 ? "; STOPPED while reading" : "");
+  const cJSON *bd = cJSON_GetObjectItemCaseSensitive(body, "block_drafter");      // tests: false = the way before, "alone" = the same passes without guesses
+  const cJSON *ex = cJSON_GetObjectItemCaseSensitive(body, "exact"); const char *ee = getenv("QWEN_EXACT"); const int exact = cJSON_IsBool(ex) ? cJSON_IsTrue(ex) : ee && *ee == '1';
+  const int fast = W8 && FL && !exact && np > 1 && np + 16 < CTX && spec && !cJSON_IsFalse(bd) && q4w8_fits(W8, np + 64), alone = cJSON_IsString(bd) && !strcmp(bd->valuestring, "alone"); if (FL) q4fl_sleep(FL, !fast); q4s_all(S, fast, seq[np - 1]); { /* the system text behind the frame up to the date or the folder, which OpenCode writes at its end: this part is the same tomorrow and in another folder, so it is worth saving. No such place found: without the last 400 words */
+    int e_ = mark; while (e_ > 0 && e_ + 2 < np && seq[e_] == 248045 && SYS >= 0 && seq[e_ + 1] == SYS) { int k = e_ + 2; while (k < np && seq[k] != T_END) ++k; if (k + 2 >= np) break; e_ = k + 2; } q4s_fixed(S, e_ - 400 > mark ? same_until(seq, mark, e_) : 0); }
+  const double b0 = heat("battery"), h0 = heat("quiet_therm");
+  const double t0 = now_ms(), c0 = cpu_ms(); q4s_info pi = { 0 }; rd rs = { r, &g, cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(body, "return_progress")), -1, 0, np, 0, 0 }; q4c_stat cz; q4c_stats(q4e_ctx(E), -1, &cz, 1); RD = &rs; const int rc = q4s_prompt(S, seq, np - fast, mark, reading, &rs, &pi); RD = NULL; const double t1 = now_ms(), c1 = cpu_ms();
+  fprintf(stderr, "[serve] prompt %d tokens: %d known (%s), %d read in %.0f ms (CPU %.0f ms); effort %d budget %d temp %.2f%s max %d%s\n", np, pi.kept, pi.how ? pi.how : "-", pi.read, t1 - t0, c1 - c0, effort, budget, sp.temp, exact ? " exact" : "", maxt, rc == -2 ? "; STOPPED while reading" : "");
   q4c_stats(q4e_ctx(E), -1, &cz, 1); if (cz.words) fprintf(stderr, "[serve] reading: %.0f changed pools per word and layer, choice %.0f ms, bringing in %.0f ms, store %.0f ms\n", (double)cz.changed / (double)cz.words, cz.score_ms, cz.copy_ms, cz.add_ms);
   if (rc && rs.open) { if (rc == -1) { sendf(r, "data: {\"error\":{\"code\":500,\"message\":\"the NPU reported an error, please try again\",\"type\":\"server_error\"}}\n\n"); fprintf(stderr, "[serve] the NPU reported an error while reading\n"); } goto end; }
   if (rc) { if (rc == -1) send_err(r, 500, "the NPU reported an error, please try again"); else if (rc == -3) send_full(r, np, CTX); goto end; }   // -2: the client has gone
   if (g.stream) open_stream(&rs);
   double u1, k1, u2, k2; cpu_split(&u1, &k1); q4x_stat x0, x1; q4x_stats(X, &x0, 0); q4e_stat e0, e1; q4e_stats(E, &e0, 0);
-  int ns = np, ngen = 0, nthink = 0, full = 0; static const int32_t NEVER[] = { 248045, T_TH }; static const int32_t THINK[] = { 248045, T_TH, T_CALL, T_CALL_END };      // tokens that make no sense at this place
+  int ns = np, ngen = 0, nthink = 0, full = 0, rounds = 0, kept = 0; wrote wf = { 0 }; int slow = !fast, tried = 0, oldw = 0; double share = 0;
+  again: if (!slow) { const int e_ = write_fast(r, &g, &sp, seq, &ns, maxt, budget, !alone, &wf); ngen = wf.ngen; nthink = wf.nthink; if (!e_ && wf.low && !g.finished) { q4s_info p2 = { 0 }; q4fl_sleep(FL, 1); q4s_all(S, 0, 0); if (q4s_prompt(S, seq, ns, 0, NULL, NULL, &p2)) { g.finish = "error"; g.finished = 1; } slow = 1; tried = 0; share = 0.7; } }
   // The drafter guesses the word after next, a pass reads the chosen word and the guess, then the guess is kept or not (q4h_verify: what comes out follows the model alone, at every temperature). `open`: so many words of the last pass count, but that is not entered yet
-  static long nreq; ++nreq; int row = 0, open = 0, rounds = 0, kept = 0; int32_t guess = -1; q4dist dm, dg;
-  while (!g.finished && !gone(r) && !g_stop) {
+  static long nreq; ++nreq; int row = 0, open = 0, thinks[2] = { -1, -1 }; int32_t guess = -1;
+  while (slow && !g.finished && !gone(r) && !g_stop) {
     if (ngen >= maxt) { g.finished = 1; g.finish = "length"; break; }
-    #define BANS g.mode == 1 ? THINK : NEVER, g.mode == 1 ? 4 : 2
-    if (g.mode == 1 && budget >= 0 && nthink >= budget) q4h_only(&dm, T_TH_END); else next_dist(row, &sp, seq, ns, BANS, &dm);
-    const int32_t tok = guess >= 0 ? q4h_verify(&dm, &dg, guess, &sp) : q4h_draw(&dm, &sp); const int hit = guess >= 0 && tok == guess;
-    if (TR) { q4cand c[Q4_CAND]; q4h_best(&HD, q4e_h(E, row), q4e_filter(E, row), c); fprintf(TR, "%ld %d %d %d %.3f %d %d\n", nreq, ngen, tok, c[1].id, c[0].l - c[1].l, row, guess); fflush(TR); }
+    // the word comes from the NPU (sp_q4pick): with the pass itself, or once more from its candidates (the first word of an answer; other words forbidden than expected). Nothing is calculated here
+    int32_t tok; const int think = g.mode == 1; if (think && budget >= 0 && nthink >= budget) tok = T_TH_END; else { const q4draw_out *w = thinks[row] == think ? q4e_drawn(E, 0) : NULL; if (!w && guess < 0) { draw_set(q4e_draw_in(E, 0), &sp, seq, ns, think, think, -1, NULL, 1); w = q4e_draw_again(E, 0); } if (!w) { g.finish = "error"; break; } tok = w->tok[row]; sp.seed = w->seed[row]; }
+    const int hit = guess >= 0 && tok == guess;
+    if (TR) { const q4cand *np = (const q4cand *)q4e_cand(E, row); if (np) fprintf(TR, "%ld %d %d %d %.3f %d %d\n", nreq, ngen, tok, np[1].id, np[0].l - np[1].l, row, guess); fflush(TR); }
     if (tok == T_END || tok == T_EOS) { g.finished = 1; g.finish = "stop"; break; }
-    if (g.mode == 1) ++nthink; seq[ns++] = tok; ++ngen; on_token(&g, tok); if (guess >= 0) { ++rounds; kept += hit; } guess = -1;
+    if (g.mode == 1) ++nthink; seq[ns++] = tok; ++ngen; oldw += fast; on_token(&g, tok); if (guess >= 0) { ++rounds; kept += hit; ++tried; share += 0.05 * (hit - share); } guess = -1;
     if (hit) { open = 2; row = 1; continue; }   // the guess was right: the scores behind it are there already
     if (g.finished || gone(r) || g_stop) break; if (ngen >= maxt) { g.finished = 1; g.finish = "length"; break; }
-    int32_t two[2] = { tok, 0 }; int w = 1, rc_ = 0;
-    if (spec && ns + 1 < CTX && ngen + 1 < maxt) { if (!(rc_ = q4s_draft(S, open, tok))) { guess_dist(&sp, seq, ns, BANS, &dg); two[1] = guess = q4h_draw(&dg, &sp); w = 2; } } else if (open) rc_ = q4s_take(S, open);
+    if (fast && wf.turns < SWITCHES && tried >= BACK_AFTER && share >= BACK && q4w8_fits(W8, ns)) { if (open && q4s_take(S, open)) { g.finish = "error"; open = 0; break; } open = 0; slow = 0; q4fl_sleep(FL, 0); wf.ngen = ngen; wf.nthink = nthink; goto again; }      // the engine has read everything but the last word: what write_fast wants
+    int32_t two[2] = { tok, 0 }; int w = 1, rc_ = 0; const q4draw_dist *dg = NULL;
+    if (spec && ns + 1 < CTX && ngen + 1 < maxt) { const int th = g.mode == 1; draw_set(q4e_draw_in(E, 1), &sp, seq, ns, th, th, -1, NULL, 1); if (!(rc_ = q4s_draft(S, open, tok))) { const q4draw_out *d = q4e_drawn(E, 1); if (!d) rc_ = -1; else { const int t = q4e_drow(E); dg = &d->d[t]; two[1] = guess = d->tok[t]; sp.seed = d->seed[t]; w = 2; } } } else if (open) rc_ = q4s_take(S, open);
+    thinks[0] = g.mode == 1; thinks[1] = g.mode == 1 && guess != T_TH_END; if (!rc_) draw_set(q4e_draw_in(E, 0), &sp, seq, ns, thinks[0], thinks[1], guess, dg, 0);
     if (rc_ || q4s_open_pass(S, two, w)) { g.finish = "error"; open = 0; break; } open = 1; row = 0;
   }
   if (open && q4s_take(S, open)) g.finish = "error";
@@ -242,12 +294,14 @@ static void handle_chat(req *r) {
   if (g.finish && !strcmp(g.finish, "stop") && !g.nstops && g.mode == 0) { const int h = effort == QE_OFF ? 2 : 1; const cJSON *c0_ = g.calls ? cJSON_GetArrayItem(g.calls, 0) : NULL; remember(g.content.s, g.content.n, c0_ ? cJSON_GetObjectItemCaseSensitive(c0_, "id")->valuestring : NULL, seq + np - h, ns - np + h); if (g.calls) g.finish = "tool_calls"; }
   else if ((r->failed || g_stop) && g.mode == 0 && !g.calls && !g.nstops && g.content.sent == g.content.n) { const int h = effort == QE_OFF ? 2 : 1; remember(g.content.s, g.content.n, NULL, seq + np - h, ns - np + h); }   // stopped by the user: the page sends back what it has seen
   fprintf(stderr, "[serve] wrote %d tokens (%d thinking) in %.0f ms (%.1f tok/s; programs %.1f ms per token, CPU %.2f ms: %.2f own + %.2f kernel; %.1f experts missing per token, %.2f ms waiting for them), finish %s%s%s\n", ngen, nthink, t2 - t1, ngen ? ngen * 1e3 / (t2 - t1) : 0, ngen ? (e1.work_ms - e0.work_ms) / ngen : 0, ngen ? (c2 - c1) / ngen : 0, ngen ? (u2 - u1) / ngen : 0, ngen ? (k2 - k1) / ngen : 0, ngen ? (double)(x1.missed - x0.missed) / ngen : 0, ngen ? (x1.wait_ms - x0.wait_ms) / ngen : 0, g.finish ? g.finish : "?", full ? ", context full" : "", r->failed ? " (client gone)" : "");
-  if (rounds) fprintf(stderr, "[serve] drafter: %d of %d guesses kept (%.1f %%), %.3f words per pass, %.2f ms per guess\n", kept, rounds, 100.0 * kept / rounds, (double)ngen / (double)(e1.passes - e0.passes + 1e-9), (e1.draft_ms - e0.draft_ms) / (double)(e1.drafts - e0.drafts + 1e-9));
-  if (ngen) { const double k = (double)(e1.passes - e0.passes) + 1e-9; fprintf(stderr, "[serve] per pass: %.1f ms = rows %.1f, handing over %.1f, waiting for programs %.1f, for experts %.1f, rest %.1f; + accept %.2f; calls %.1f, second calls %.1f\n", (e1.ms - e0.ms) / k, (e1.rows_ms - e0.rows_ms) / k, (e1.send_ms - e0.send_ms) / k, (e1.wait_ms - e0.wait_ms) / k, (e1.load_ms - e0.load_ms) / k, (e1.ms - e0.ms - e1.rows_ms + e0.rows_ms - e1.send_ms + e0.send_ms - e1.wait_ms + e0.wait_ms - e1.load_ms + e0.load_ms) / k, (e1.accept_ms - e0.accept_ms) / k, (e1.calls - e0.calls) / k, (e1.second - e0.second) / k); }
+  const double old_ = (double)(e1.passes - e0.passes), all_ = fast ? wf.passes + old_ : old_; const int own = rounds, ownk = kept; if (fast) { rounds += wf.guesses; kept += wf.kept; const double k = wf.passes + 1e-9; fprintf(stderr, "[serve] block drafter%s: %d passes (8 / 4 / 2 words: %d / %d / %d), %.3f words per pass, %d of %d guesses kept; per pass %.1f experts missing, %.1f ms waiting for them, TPU %.1f ms, word pick %.1f\n", alone ? " (no guesses)" : "", wf.passes, wf.gear[0], wf.gear[1], wf.gear[2], (ngen - oldw) / k, wf.kept, wf.guesses, wf.missing / k, wf.load_ms / k, wf.tpu_ms / k, wf.pick_ms / k); if (oldw) fprintf(stderr, "[serve] too few guesses were right: %d of the %d words with passes of 2 words (%.0f passes, %d of %d guesses kept), %d turns of the block drafter\n", oldw, ngen, old_, ownk, own, wf.turns); }
+  note_use(fast ? oldw ? "dflash2 + 2 words" : "dflash2" : exact ? "exact" : spec ? "2 words" : "1 word", sp.temp, np, pi.read, t1 - t0, ngen, t2 - t1, all_, fast ? wf.gear : NULL, rounds ? 100.0 * kept / rounds : 0, (wf.missing + (fast && !oldw ? 0 : (double)(x1.missed - x0.missed) - (fast ? wf.missing : 0))) / (all_ + 1e-9), ngen ? (c2 - c1) / ngen : 0, g.finish, b0, h0);
+  if (rounds && !fast) fprintf(stderr, "[serve] drafter: %d of %d guesses kept (%.1f %%), %.3f words per pass, %.2f ms per guess\n", kept, rounds, 100.0 * kept / rounds, (double)ngen / (double)(e1.passes - e0.passes + 1e-9), (e1.draft_ms - e0.draft_ms) / (double)(e1.drafts - e0.drafts + 1e-9));
+  if (ngen && !fast) { const double k = (double)(e1.passes - e0.passes) + 1e-9; fprintf(stderr, "[serve] per pass: %.1f ms = rows %.1f, handing over %.1f, waiting for programs %.1f, for experts %.1f, rest %.1f; + accept %.2f; calls %.1f, second calls %.1f\n", (e1.ms - e0.ms) / k, (e1.rows_ms - e0.rows_ms) / k, (e1.send_ms - e0.send_ms) / k, (e1.wait_ms - e0.wait_ms) / k, (e1.load_ms - e0.load_ms) / k, (e1.ms - e0.ms - e1.rows_ms + e0.rows_ms - e1.send_ms + e0.send_ms - e1.wait_ms + e0.wait_ms - e1.load_ms + e0.load_ms) / k, (e1.accept_ms - e0.accept_ms) / k, (e1.calls - e0.calls) / k, (e1.second - e0.second) / k); }
   q4c_stats(q4e_ctx(E), -1, &cz, 1); if (cz.words) { const double k = (double)(e1.passes - e0.passes) + 1e-9; fprintf(stderr, "[serve] long chat, per pass: choice %.2f, bringing in %.2f, store %.2f ms; changed pools per word and layer %.0f, brought in %.0f; early look %s, too late %ld\n", cz.score_ms / k, cz.copy_ms / k, cz.add_ms / k, (double)cz.changed / (double)cz.words, (double)cz.copied / (double)cz.calls, cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(body, "early_look")) ? "on" : "off", e1.late - e0.late); }
   cJSON *tm = cJSON_CreateObject(); cJSON_AddNumberToObject(tm, "cache_n", pi.kept); cJSON_AddNumberToObject(tm, "prompt_n", pi.read); cJSON_AddNumberToObject(tm, "prompt_ms", t1 - t0); cJSON_AddNumberToObject(tm, "prompt_per_second", pi.read * 1e3 / (t1 - t0 + 1e-9));
   cJSON_AddNumberToObject(tm, "predicted_n", ngen); cJSON_AddNumberToObject(tm, "predicted_ms", t2 - t1); cJSON_AddNumberToObject(tm, "predicted_per_second", ngen * 1e3 / (t2 - t1 + 1e-9)); cJSON_AddNumberToObject(tm, "cpu_ms_per_token", ngen ? (c2 - c1) / ngen : 0);
-  if (rounds) { cJSON_AddNumberToObject(tm, "draft_n", rounds); cJSON_AddNumberToObject(tm, "draft_n_accepted", kept); }
+  cJSON_AddNumberToObject(tm, "passes", all_); if (rounds) { cJSON_AddNumberToObject(tm, "draft_n", rounds); cJSON_AddNumberToObject(tm, "draft_n_accepted", kept); }
   cJSON *us = cJSON_CreateObject(); cJSON_AddNumberToObject(us, "prompt_tokens", np); cJSON_AddNumberToObject(us, "completion_tokens", ngen); cJSON_AddNumberToObject(us, "total_tokens", ns); const char *fin = g.finish ? g.finish : "stop";
   if (g.stream) {
     flush_field(&g, &g.reasoning, "reasoning_content", 1); flush_field(&g, &g.content, "content", 1);
@@ -286,7 +340,7 @@ static void on_stop(int s) { (void)s; if (g_stop) _exit(1); g_stop = 1; }   // a
 static void soft_src(void *c, int l, int e, char *d) { q4sw_expert(q4sw_file(c, l), e, d); }
 static void wake(int on) { q4x_awake(X, on); if (M->ctx && !strcmp(M->name, "NPU")) q4npu_wake(M, on); }
 static int need(const char *n, int id) { if (qtok_find(TK, n) == id) return 0; fprintf(stderr, "[serve] the vocabulary has %s at another place\n", n); return 1; }
-/* how many experts per layer stay in memory: from 152/128 (Pixel 11 Pro XL, 16 GB) down to 32, depending on free RAM; not tested on a phone with less RAM */
+/* how many experts per layer stay in memory: auto-scales from 152/128 (16 GB Pixel 11 Pro XL/Fold) down to 64/48/32 (12 GB Pixel 11) based on free RAM */
 enum { SL_MIN = 32, SL_LOW = 128, SL_HIGH = 144, SL_HIGH_FT = 152, MB_BASE = 1770 /* engine + p1c + head/embed */, MB_KEEP = 1400 /* headroom for browser + snapshots + Android */ };
 static long mem_free(void) { FILE *f = fopen("/proc/meminfo", "r"); char l[128]; long k = 0; while (f && fgets(l, sizeof l, f)) if (sscanf(l, "MemAvailable: %ld kB", &k) == 1) break; if (f) fclose(f); return k / 1024; }
 static int pick_slots(int want, long mb, int layers, int is_ft) { const int hi = is_ft ? SL_HIGH_FT : SL_HIGH; const long sb = is_ft ? 794624L : (long)SLOT; const long kv_mb = (long)(CTX / 1024 * 6.0);
@@ -294,23 +348,31 @@ static int pick_slots(int want, long mb, int layers, int is_ft) { const int hi =
   const int cands[] = { hi, 128, 112, 96, 80, 64, 48, 32 }; int n = SL_MIN; long best_left = 0;
   for (size_t i = 0; i < sizeof cands / sizeof cands[0]; ++i) { const long x = (long)layers * cands[i] * sb >> 20, left = mb - MB_BASE - x - kv_mb, need_keep = (cands[i] == hi) ? 1900 : MB_KEEP; if (left >= need_keep) { n = cands[i]; best_left = left; break; } best_left = left; }
   fprintf(stderr, "[serve] %d experts per layer in memory (auto): %ld MB free, ctx %d (~%ld MB headroom)\n", n, mb, CTX, best_left); return n; }
+/* The block drafter and its programs take about FLASH_MB. It stays off if that would push out too many experts: fewer than FL_SLOTS per layer would be left, or more than two steps of the list */
+enum { FLASH_MB = 1000 /* 430 measured; the rest stays free for a second program like OpenCode: with 520 and 152 experts only 1.1 GB were left while it had 27,000 words read (12-30) */, FL_SLOTS = 48 };      /* measured 12-30, drafter with 16 experts per layer less against without it: program 28.8 / 20.3, 27.3 / 18.5, 20.8 / 17.7, 21.1 / 15.7 tokens/s (96 / 112, 80 / 96, 64 / 80, 48 / 64 experts). Fewer than 48: not measured, so off */
+static int room_for_flash(int want, long mb, int layers, int is_ft, int *slots) { const int a = pick_slots(want, mb, layers, is_ft), b = want > 0 ? a : pick_slots(want, mb - FLASH_MB, layers, is_ft); const char *m = getenv("QWEN_DFLASH_MIN"); const int least = m && atoi(m) > 0 ? atoi(m) : FL_SLOTS;      /* the variable is for tests */
+  const int ok = b >= least && a - b <= 40 && (want <= 0 || mb - MB_BASE - ((long)layers * a * (is_ft ? 794624L : (long)SLOT) >> 20) - (long)(CTX / 1024 * 6.0) - FLASH_MB > 700); *slots = ok ? b : a; if (!ok) fprintf(stderr, "[serve] block drafter off: it would leave %d instead of %d experts per layer in memory\n", b, a); return ok; }
 int main(int argc, char **argv) {
-  const char *host = "127.0.0.1", *wd = NULL, *vocab = NULL, *experts = NULL, *scales = NULL, *ngram = NULL, *progs = NULL, *p1 = NULL, *loop = NULL, *loop16 = NULL, *split = NULL; int port = 8106, slots = 0, power = 7, soft = 0, snaps = 9, block = 0, draft = 1;
+  const char *host = "127.0.0.1", *wd = NULL, *vocab = NULL, *experts = NULL, *scales = NULL, *ngram = NULL, *progs = NULL, *p1 = NULL, *loop = NULL, *loop16 = NULL, *split = NULL; const char *w8dir = NULL, *keepdir = NULL; int port = 8106, slots = 0, power = 7, soft = 0, snaps = 9, block = 0, draft = 1;
   for (int i = 1; i < argc; ++i) { const char *k = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL; if (v) ++i; else k = "?";
     if (!strcmp(k, "--host")) host = v; else if (!strcmp(k, "--port")) port = atoi(v); else if (!strcmp(k, "--weights")) wd = v; else if (!strcmp(k, "--vocab")) vocab = v; else if (!strcmp(k, "--experts")) experts = v; else if (!strcmp(k, "--scales")) scales = v; else if (!strcmp(k, "--ngram")) ngram = v; else if (!strcmp(k, "--progs")) progs = v; else if (!strcmp(k, "--p1")) p1 = v; else if (!strcmp(k, "--loop")) loop = v; else if (!strcmp(k, "--loop16")) loop16 = v; else if (!strcmp(k, "--split")) split = v; else if (!strcmp(k, "--block")) block = atoi(v);
-    else if (!strcmp(k, "--slots")) slots = atoi(v)   /* auto = 0 */; else if (!strcmp(k, "--power")) power = atoi(v); else if (!strcmp(k, "--soft")) soft = atoi(v); else if (!strcmp(k, "--draft")) draft = atoi(v); else if (!strcmp(k, "--snapshots")) snaps = atoi(v); else if (!strcmp(k, "--ctx")) CTX = atoi(v); else if (!strcmp(k, "--alias")) ALIAS = v; else { fprintf(stderr, "q4serve: unknown option %s (see the top of q4serve.c)\n", k); return 1; } }
+    else if (!strcmp(k, "--slots")) slots = atoi(v)   /* auto = 0 */; else if (!strcmp(k, "--power")) power = atoi(v); else if (!strcmp(k, "--soft")) soft = atoi(v); else if (!strcmp(k, "--draft")) draft = atoi(v); else if (!strcmp(k, "--snapshots")) snaps = atoi(v); else if (!strcmp(k, "--ctx")) CTX = atoi(v); else if (!strcmp(k, "--alias")) ALIAS = v; else if (!strcmp(k, "--w8")) w8dir = v; else if (!strcmp(k, "--keep")) keepdir = v; else { fprintf(stderr, "q4serve: unknown option %s (see the top of q4serve.c)\n", k); return 1; } }
   if (CTX < 4096 || CTX > Q4_MAXPOS) { fprintf(stderr, "--ctx: 4096 .. %d\n", Q4_MAXPOS); return 1; }
   if (!wd || !vocab || (!soft && (!experts || !progs || !p1 || !loop || !split))) { fprintf(stderr, "--weights, --vocab, --experts, --progs, --p1, --loop and --split are needed\n"); return 1; } char err[512]; const double t0 = now_ms(); if (!(TK = qtok_open(vocab, err, sizeof err))) { fprintf(stderr, "[serve] tokenizer: %s\n", err); return 2; }
   if (need("<|im_end|>", T_END) || need("<|endoftext|>", T_EOS) || need("<|im_start|>", 248045) || need("<think>", T_TH) || need("</think>", T_TH_END) || need("<tool_call>", T_CALL) || need("</tool_call>", T_CALL_END) || qtok_n(TK) != VOC) return 2;
   #define NO(what) do { fprintf(stderr, "[serve] cannot start: %s: %s\n", what, err); return 2; } while (0)
-  const int layers = NL + (draft ? 1 : 0); const long mb0 = mem_free(); const int is_ft = (!soft && loop && strstr(loop, "sp_ft_") != NULL); slots = pick_slots(slots, mb0, layers, is_ft); static q4wf hf; if (soft) { q4k_threads(5); const q4sw_opts so = { wd, 0, NL, 1, 1, draft }; if (!(M = q4sw_open(&so, layers * slots, err, sizeof err))) NO("weights"); q4h_open(&HD, q4sw_file(M, NL)); } else { const q4npu_opts no = { progs, p1, loop, 0, NL - 1, 1, draft, block > 0 && loop16, loop16, layers * slots, power, NULL, 0, split, 31039488 }; 
+  const int layers = NL + (draft ? 1 : 0); const long mb0 = mem_free(); const int is_ft = (!soft && loop && strstr(loop, "sp_ft_") != NULL); { const char *off = getenv("QWEN_DFLASH"); if (off && *off == '0') w8dir = NULL; } if (w8dir && access(w8dir, R_OK)) { fprintf(stderr, "[serve] block drafter off: %s is not there\n", w8dir); w8dir = NULL; } if (w8dir && !room_for_flash(slots, mb0, layers, is_ft, &slots)) w8dir = NULL; else if (!w8dir) slots = pick_slots(slots, mb0, layers, is_ft); if (w8dir) setenv("QWEN_W8", w8dir, 1); if (soft) { fprintf(stderr, "[serve] there is no CPU mode: this server runs on the NPU\n"); return 1; } { const q4npu_opts no = { progs, p1, loop, 0, NL - 1, 1, draft, block > 0 && loop16, loop16, layers * slots, power, NULL, 0, split, 31039488 }; 
 #ifdef STAND_IN   // tests: test/null.c, no NPU
     q4be *q4null_open(int slots); (void)no; if (!(M = q4null_open(layers * slots))) NO("stand-in");
 #else
     if (!(M = q4npu_open(&no, err, sizeof err))) NO("NPU");
 #endif
-    if (q4w_open(&hf, wd, "head", err, sizeof err)) NO("head"); q4h_open(&HD, &hf); }
+    }
   const q4x_opts xo = { soft ? NULL : experts, soft ? soft_src : NULL, M, layers, slots, 2, 0, 0, soft ? NULL : scales }; if (!(X = q4x_open(&xo, M, err, sizeof err))) NO("experts"); if (!(RW = q4r_open(wd, ngram, err, sizeof err))) NO("rows"); const q4e_opts eo = { 0, NL - 1, 1, draft, q4r_embed, ROWS_NGRAM, RW, ngram ? (void (*)(void *, const int32_t *, int))ROWS_AHEAD : NULL, NULL, NULL, wd, block > 0, 4, alive }; if (!(E = q4e_open(&eo, M, X, err, sizeof err))) NO("engine"); if (block && q4p_open(E, block, err, sizeof err)) NO("prompts"); S = q4s_open(E, snaps);
+  if (w8dir) { char p[700]; snprintf(p, sizeof p, "%s/flash", w8dir); if (!(W8 = q4w8_open(E, err, sizeof err)) || !(FL = q4fl_open(E, p, err, sizeof err))) { fprintf(stderr, "[serve] block drafter off: %s\n", err); W8 = NULL; FL = NULL; } else { E->fl = FL; q4fl_sleep(FL, 1); fprintf(stderr, "[serve] block drafter on%s, %ld MB free now\n", getenv("QWEN_EXACT") && *getenv("QWEN_EXACT") == '1' ? ", but QWEN_EXACT=1: only for requests with \"exact\": false" : "", mem_free()); } }
+  { int32_t t[8]; if (qtok_encode(TK, "system", 6, QT_PLAIN, t, 8) == 1) SYS = t[0]; const char *off = getenv("QWEN_KEEP"); if (keepdir && !(off && *off == '0')) { /* valid for these model files and this form of the state only */
+      uint64_t key = 0x51344B31; const char *fs[3] = { experts, wd, vocab }; for (int i = 0; i < 3; ++i) { struct stat st; if (fs[i] && !stat(fs[i], &st)) key = (key ^ (uint64_t)st.st_size ^ (S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_mtime << 20)) * 0x9E3779B97F4A7C15ull; } key ^= q4e_snapfixed(E); if (q4s_disk(S, keepdir, key, 4 /* OpenCode: two forms of the text (tool servers late or not) for each level of thinking in use */)) fprintf(stderr, "[state] %s cannot be used, goes on without saving\n", keepdir); } }
+  if (getenv("QWEN_LOG")) USE = fopen(getenv("QWEN_LOG"), "a");
   fprintf(stderr, "[serve] ready in %.1f s on %s; held: %.0f MB experts (%d per layer), up to %.0f MB snapshots; %ld MB free before, %ld now\n", (now_ms() - t0) / 1e3, M->name, (double)layers * slots * M->expert / 1e6, slots, snaps * 17.2 + (double)q4s_limit / 1e6, mb0, mem_free());
   if (getenv("Q4_STATE")) { const double z = now_ms(); if (!q4s_read(S, getenv("Q4_STATE"))) fprintf(stderr, "[serve] goes on with a saved text of %d words (%.1f s)\n", q4s_pos(S), (now_ms() - z) / 1e3); }   // tests: long reads over several runs
   if (getenv("Q4_TRACE")) TR = fopen(getenv("Q4_TRACE"), "a");
@@ -322,7 +384,7 @@ int main(int argc, char **argv) {
   struct sigaction sa = { 0 }; sa.sa_handler = on_stop; sigemptyset(&sa.sa_mask); sa.sa_flags = 0; sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL);
   signal(SIGPIPE, SIG_IGN); srand((unsigned)time(NULL));
   fprintf(stderr, "[serve] listening on http://%s:%d (model %s, context %d)\n", host, port, ALIAS, CTX);
-  const int idle = getenv("QWEN_IDLE_MS") ? atoi(getenv("QWEN_IDLE_MS")) : 3000; int awake = 1;
+  const int idle = getenv("QWEN_IDLE_MS") ? atoi(getenv("QWEN_IDLE_MS")) : 3000; int awake = 1; wake(1);      /* or the first conversation runs with the storage asleep */
   // Browsers open spare connections and leave them silent: those wait in w[] (2 s at most) while the ones that have something to say are served.
   const int quit = getenv("QWEN_QUIT_MS") ? atoi(getenv("QWEN_QUIT_MS")) : 0; double heard = now_ms();   // > 0: stop by itself after this long without any request (an open page asks every 15 s)
   enum { NW = 64 }; struct { int fd; double t; } w[NW]; int nw = 0; double last = now_ms();

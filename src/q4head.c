@@ -20,6 +20,7 @@ void q4h_dist(const q4cand c[Q4_CAND], const q4samp * p, const int32_t * rec, in
     s = 0; for (int i = 0; i < n; ++i) s += q[i] = d->roll ? exp(((double) t[i].l - t[0].l) / p->temp) : 1; d->n = n; for (int i = 0; i < n; ++i) { d->id[i] = t[i].id; d->l[i] = t[i].l; d->p[i] = q[i] / s; } }
 void q4h_only(q4dist * d, int32_t id) { d->n = 1; d->roll = 0; d->id[0] = id; d->l[0] = 0; d->p[0] = 1; }
 static double unit(q4samp * p) { return (double) (next(&p->seed) >> 11) * 0x1p-53; }
+double q4h_unit(q4samp * p) { return unit(p); }
 int32_t q4h_draw(const q4dist * d, q4samp * p) { if (!d->roll) return d->id[0]; double r = unit(p); for (int i = 0; i < d->n; ++i) if ((r -= d->p[i]) < 0) return d->id[i]; return d->id[d->n - 1]; }
 static double chance(const q4dist * d, int32_t id) { for (int i = 0; i < d->n; ++i) if (d->id[i] == id) return d->p[i]; return 0; }
 int32_t q4h_verify(const q4dist * m, const q4dist * g, int32_t guess, q4samp * p) { const double a = chance(m, guess), b = chance(g, guess); if (a >= b) return guess; if (a > 0 && unit(p) * b < a) return guess;
